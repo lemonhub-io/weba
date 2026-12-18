@@ -316,7 +316,7 @@ fn cmd_find(
                     return miss(json, "find");
                 }
                 if json {
-                    return write_stdout(&find_json(&query, "lex", Some(&err), hits));
+                    return write_stdout(&find_json(&query, "lex", Some(&err), &hits));
                 }
             }
         }
@@ -625,7 +625,7 @@ fn json_escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{c:04x}")),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
