@@ -1,6 +1,6 @@
 # weba
 
-本地 HTML 幻灯片技能库的查询命令，也能把做好的 HTML 动画直接出成视频。技能原文不在这个仓库里。
+本地 HTML 幻灯片技能库的查询命令，也能把做好的 HTML 动画直接出成视频。技能原文不在这个仓库里，安装时按登记表拉取。
 
 本机二进制：`/www/home_lemon/envoku/weba/bin/weba`
 
@@ -9,8 +9,8 @@
 在库目录里运行，或加上 `--root`。也可以设 `WEBA_ROOT`。库目录要同时能看到 `theme-studio`、`academic` 这类分类文件夹。
 
 ```
+weba install
 weba 给研究生讲一篇论文
-weba --lex 杂志排版
 weba --cat academic 答辩
 weba list
 weba list academic
@@ -19,11 +19,11 @@ weba stat
 weba stat --all
 ```
 
-默认按句意找，模型是 `bge-small-zh`。第一次会下载模型，索引写在库目录的 `.weba`。模型缓存默认在 `~/.cache/weba`，可用 `WEBA_CACHE` 改位置。
+`weba install` 读取 [many-ppt-skills](https://github.com/brycewang-stanford/many-ppt-skills) 的 HTML 路线，把每个仓库里的 `SKILL.md` 拉进库目录。已归类的放回原分类，登记表里新出现的放进 `html`。已经从库里拿掉的不会再拉回来。需要 `curl`。GitHub 接口额度用本机 `gh` 登录，或环境变量 `GH_TOKEN`。
 
-已经知道技能名或原词时用 `--lex`。`--body` 只在关键词模式下连正文查。`--cat` 只在该分类里找。
+查找按关键词，多个词都要出现。`--body` 连正文查。`--cat` 只在该分类里找。
 
-`find`、`list`、`show`、`stat`、`video`、`help` 是命令。要搜这些词本身，写成 `weba find list`。
+`find`、`list`、`show`、`stat`、`video`、`install`、`help` 是命令。要搜这些词本身，写成 `weba find list`。
 
 没找到时退出码是 1。用法不对是 2。
 
@@ -62,13 +62,15 @@ weba video deck.html --method slides --hold 2
 加 `--json`，stdout 只有一个 JSON 对象。不加则仍是给人看的原文。技能说明在 `skills/weba/SKILL.md`。
 
 ```
+weba --json install
 weba --json 给研究生讲一篇论文
-weba --json --lex 杂志
 weba --json show guizang-ppt-skill
 weba --json video deck.html --sec 8 --out deck.mp4
 ```
 
-查找成功时看 `hits` 前 3 条。`file` 是技能文件的绝对路径。`mode` 为 `sem` 或 `lex`。语义结果带 `score`。换种说法时不要只信第 1 条。
+查找成功时看 `hits` 前 3 条。`file` 是技能文件的绝对路径。换种说法时不要只信第 1 条。
+
+安装成功时看 `files` 和 `failed`。`failed` 为空才算全部拉完。
 
 出视频成功时看 `file`，那是成片路径。`ok` 为 false 就是失败。
 

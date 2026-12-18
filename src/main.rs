@@ -1,9 +1,11 @@
+mod catalog;
 mod front;
+mod install;
 mod scan;
-mod sem;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::env;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -14,6 +16,7 @@ const HELP: &str = "\
 weba 查询本地 HTML 幻灯片技能
 
 用法
+  weba install
   weba <关键词> [更多关键词]
   weba find <关键词>...
   weba list [分类]
@@ -26,7 +29,6 @@ weba 查询本地 HTML 幻灯片技能
   --root 路径
   --cat 分类
   --body
-  --lex
   --json
   --all
   --out 输出
@@ -37,9 +39,8 @@ weba 查询本地 HTML 幻灯片技能
   --hold 每页秒数
 
 说明
-  默认按意思找 模型是 bge-small-zh
-  第一次会下载模型 索引写在库目录的 .weba
-  --lex 改回关键词 --body 只在关键词模式下连正文查
+  install 按登记表把 HTML 路线的技能文档全部拉到库里
+  查找按关键词 多个词都要出现 --body 连正文一起查
   --json 输出一行 JSON 给 Codex Claude Code AGY Grok 读 终端里不加这个参数仍是原文
   在含 theme-studio 和 academic 等分类的目录下运行 或用 --root
   环境变量 WEBA_ROOT 也是根目录
@@ -48,7 +49,7 @@ weba 查询本地 HTML 幻灯片技能
   virtual 按帧快进 realtime 按真实时间录 页面里有视频时自动走 realtime
   slides 逐页截图 每页停留 --hold 秒
   看不出时长就加 --sec
-  find list show stat video help 是命令 要搜这些词请写 weba find list
+  find list show stat video install help 是命令 要搜这些词请写 weba find list
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,7 +57,6 @@ struct Opt {
     root: Option<PathBuf>,
     cat: Option<String>,
     body: bool,
-    lex: bool,
     json: bool,
     all: bool,
     cmd: Cmd,
@@ -78,6 +78,7 @@ enum Cmd {
         method: String,
         hold_ms: u32,
     },
+    Install,
     Help,
 }
 
@@ -101,6 +102,13 @@ fn run() -> i32 {
         } else {
             write_stdout(HELP)
         };
+    }
+    if matches!(opt.cmd, Cmd::Install) {
+        let root = match resolve_install_root(&opt) {
+            Ok(root) => root,
+            Err(err) => return fail(opt.json, &err, 2),
+        };
+        return cmd_install(&root, opt.json);
     }
     if let Cmd::Video {
         input,
@@ -144,13 +152,11 @@ fn run() -> i32 {
         .collect();
     match &opt.cmd {
         Cmd::Help => 0,
-        Cmd::Find { words } => {
-            cmd_find(&root, &skills, &filtered, words, opt.body, opt.lex, opt.json)
-        }
+        Cmd::Find { words } => cmd_find(&filtered, words, opt.body, opt.json),
         Cmd::List => cmd_list(&filtered, opt.json),
         Cmd::Show { query } => cmd_show(&filtered, query, opt.json),
         Cmd::Stat => cmd_stat(&filtered, opt.all, &root, opt.cat.as_deref(), opt.json),
-        Cmd::Video { .. } => 0,
+        Cmd::Video { .. } | Cmd::Install => 0,
     }
 }
 
@@ -158,7 +164,6 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
     let mut root = None;
     let mut cat = None;
     let mut body = false;
-    let mut lex = false;
     let mut json = false;
     let mut all = false;
     let mut out_path = None;
@@ -179,7 +184,6 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
                 root,
                 cat,
                 body,
-                lex,
                 json,
                 all,
                 cmd: Cmd::Help,
@@ -210,8 +214,6 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
             cat = Some(value.to_string());
         } else if arg == "--body" || arg == "-b" {
             body = true;
-        } else if arg == "--lex" {
-            lex = true;
         } else if arg == "--json" {
             json = true;
         } else if arg == "--all" || arg == "-a" {
@@ -300,6 +302,12 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
                 }
                 Cmd::Stat
             }
+            "install" => {
+                if positionals.len() != 1 {
+                    return Err("install 不接受参数".into());
+                }
+                Cmd::Install
+            }
             "help" => Cmd::Help,
             "video" => {
                 if positionals.len() != 2 {
@@ -326,14 +334,14 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
     if video_flags && !matches!(cmd, Cmd::Video { .. }) {
         return Err("--out --sec --fps --size --method --hold 只用于 video".into());
     }
-    if matches!(cmd, Cmd::Video { .. }) && (body || lex || all || cat.is_some()) {
-        return Err("video 不用 --body --lex --all --cat".into());
+    if matches!(cmd, Cmd::Video { .. }) && (body || all || cat.is_some()) {
+        return Err("video 不用 --body --all --cat".into());
+    }
+    if matches!(cmd, Cmd::Install) && (body || all || cat.is_some()) {
+        return Err("install 不用 --body --all --cat".into());
     }
     if body && !matches!(cmd, Cmd::Find { .. }) {
         return Err("--body 只用于查找".into());
-    }
-    if lex && !matches!(cmd, Cmd::Find { .. }) {
-        return Err("--lex 只用于查找".into());
     }
     if all && !matches!(cmd, Cmd::Stat) {
         return Err("--all 只用于 stat".into());
@@ -342,11 +350,69 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
         root,
         cat,
         body,
-        lex,
         json,
         all,
         cmd,
     })
+}
+
+fn resolve_install_root(opt: &Opt) -> Result<PathBuf, String> {
+    if let Some(path) = &opt.root {
+        fs::create_dir_all(path).map_err(|err| format!("建不了目录 {} {err}", path.display()))?;
+        return Ok(path.clone());
+    }
+    if let Some(path) = env::var_os("WEBA_ROOT") {
+        let path = PathBuf::from(path);
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("建不了目录 {} {err}", path.display()))?;
+        return Ok(path);
+    }
+    let cwd = env::current_dir().map_err(|err| err.to_string())?;
+    scan::find_root(&cwd).ok_or_else(|| "找不到技能库 用 --root 指定安装位置".to_string())
+}
+
+fn cmd_install(root: &Path, json: bool) -> i32 {
+    match install::pull(root) {
+        Ok(report) => {
+            let ok = report.failed.is_empty();
+            if json {
+                let mut failed = String::from("[");
+                for (index, (id, err)) in report.failed.iter().enumerate() {
+                    if index > 0 {
+                        failed.push(',');
+                    }
+                    failed.push_str(&format!(
+                        "{{\"id\":\"{}\",\"error\":\"{}\"}}",
+                        json_escape(id),
+                        json_escape(err)
+                    ));
+                }
+                failed.push(']');
+                let code = if ok { 0 } else { 1 };
+                let _ = write_stdout(&format!(
+                    "{{\"ok\":{ok},\"cmd\":\"install\",\"root\":\"{}\",\"repos\":{},\"files\":{},\"failed\":{failed}}}",
+                    json_escape(&root.display().to_string()),
+                    report.repos,
+                    report.files,
+                ));
+                return code;
+            }
+            let mut lines = vec![format!(
+                "{} 仓库  {} 文档",
+                report.repos, report.files
+            )];
+            if !ok {
+                lines.push(format!("失败 {}", report.failed.len()));
+                for (id, err) in &report.failed {
+                    lines.push(format!("{id}  {err}"));
+                }
+                let _ = write_lines(&lines);
+                return 1;
+            }
+            write_lines(&lines)
+        }
+        Err(err) => fail(json, &err, 2),
+    }
 }
 
 fn resolve_root(opt: &Opt) -> Result<PathBuf, String> {
@@ -380,62 +446,14 @@ fn ensure_cat(skills: &[Skill], cat: &str) -> Result<(), String> {
     }
 }
 
-fn cmd_find(
-    root: &Path,
-    skills: &[Skill],
-    shown: &[&Skill],
-    words: &[String],
-    body: bool,
-    lex: bool,
-    json: bool,
-) -> i32 {
+fn cmd_find(shown: &[&Skill], words: &[String], body: bool, json: bool) -> i32 {
     let query = words.join(" ");
-    if !lex {
-        match sem::search(root, skills, shown, &query) {
-            Ok(hits) => {
-                if hits.is_empty() {
-                    return miss(json, "find");
-                }
-                let by_rel: HashMap<&str, &Skill> = shown
-                    .iter()
-                    .map(|skill| (scan::display_rel(&skill.rel), *skill))
-                    .collect();
-                let pairs: Vec<(&Skill, f32)> = hits
-                    .iter()
-                    .filter_map(|hit| by_rel.get(hit.rel.as_str()).map(|skill| (*skill, hit.score)))
-                    .collect();
-                if pairs.is_empty() {
-                    return miss(json, "find");
-                }
-                if json {
-                    return write_stdout(&find_json_scored(&query, "sem", None, &pairs));
-                }
-                let lines = pairs
-                    .iter()
-                    .map(|(skill, score)| format!("{score:.2}  {}", line(skill)))
-                    .collect::<Vec<_>>();
-                return write_lines(&lines);
-            }
-            Err(err) => {
-                if !json {
-                    warn(&format!("语义搜索不可用 改用关键词 {err}"));
-                }
-                let hits = scan::query(shown, words, body);
-                if hits.is_empty() {
-                    return miss(json, "find");
-                }
-                if json {
-                    return write_stdout(&find_json(&query, "lex", Some(&err), &hits));
-                }
-            }
-        }
-    }
     let hits = scan::query(shown, words, body);
     if hits.is_empty() {
         return miss(json, "find");
     }
     if json {
-        return write_stdout(&find_json(&query, "lex", None, &hits));
+        return write_stdout(&find_json(&query, &hits));
     }
     write_lines(&hits.iter().map(|skill| line(skill)).collect::<Vec<_>>())
 }
@@ -540,39 +558,12 @@ fn cmd_stat(shown: &[&Skill], all: bool, root: &Path, cat: Option<&str>, json: b
     write_lines(&lines)
 }
 
-fn find_json(query: &str, mode: &str, fallback: Option<&str>, hits: &[&Skill]) -> String {
-    let mut out = format!(
-        "{{\"ok\":true,\"cmd\":\"find\",\"mode\":\"{mode}\",\"query\":\"{}\"",
-        json_escape(query)
-    );
-    if let Some(message) = fallback {
-        out.push_str(&format!(",\"fallback\":\"{}\"", json_escape(message)));
-    }
-    out.push_str(&format!(",\"hits\":{}}}", skills_json(hits, false)));
-    out
-}
-
-fn find_json_scored(query: &str, mode: &str, fallback: Option<&str>, hits: &[(&Skill, f32)]) -> String {
-    let mut out = format!(
-        "{{\"ok\":true,\"cmd\":\"find\",\"mode\":\"{mode}\",\"query\":\"{}\"",
-        json_escape(query)
-    );
-    if let Some(message) = fallback {
-        out.push_str(&format!(",\"fallback\":\"{}\"", json_escape(message)));
-    }
-    out.push_str(",\"hits\":[");
-    for (index, (skill, score)) in hits.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        let mut item = skill_json(skill, false);
-        item.pop();
-        let score = if score.is_finite() { *score } else { 0.0 };
-        item.push_str(&format!(",\"score\":{score:.4}}}"));
-        out.push_str(&item);
-    }
-    out.push_str("]}");
-    out
+fn find_json(query: &str, hits: &[&Skill]) -> String {
+    format!(
+        "{{\"ok\":true,\"cmd\":\"find\",\"query\":\"{}\",\"hits\":{}}}",
+        json_escape(query),
+        skills_json(hits, false)
+    )
 }
 
 fn skills_json(skills: &[&Skill], with_headings: bool) -> String {
@@ -1008,6 +999,15 @@ mod tests {
     #[test]
     fn rejects_unknown_flag() {
         assert!(parse_args(vec!["--nope".into()]).is_err());
+        assert!(parse_args(vec!["--lex".into(), "杂志".into()]).is_err());
+    }
+
+    #[test]
+    fn install_takes_root_and_nothing_else() {
+        let opt = parse_args(vec!["install".into(), "--root".into(), "/tmp/weba-lib".into()]).unwrap();
+        assert_eq!(opt.cmd, Cmd::Install);
+        assert_eq!(opt.root, Some(PathBuf::from("/tmp/weba-lib")));
+        assert!(parse_args(vec!["install".into(), "--body".into()]).is_err());
     }
 
     #[test]

@@ -20,14 +20,6 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/weba dist/
-          if ldd dist/weba | grep -q onnxruntime; then
-            sudo apt-get update -qq
-            sudo apt-get install -y patchelf
-            ldd dist/weba | awk '/onnxruntime/ {print $3}' | while read -r so; do
-              cp "$so" dist/
-            done
-            patchelf --set-rpath '$ORIGIN' dist/weba
-          fi
       - uses: actions/upload-artifact@v4
         with:
           name: weba-linux-x86_64
