@@ -10,7 +10,7 @@
 
 ```
 weba install
-weba 给研究生讲一篇论文
+weba 论文
 weba --cat academic 答辩
 weba list
 weba list academic
@@ -19,9 +19,9 @@ weba stat
 weba stat --all
 ```
 
-`weba install` 读取 [many-ppt-skills](https://github.com/brycewang-stanford/many-ppt-skills) 的 HTML 路线，把每个仓库里的 `SKILL.md` 拉进库目录。已归类的放回原分类，登记表里新出现的放进 `html`。已经从库里拿掉的不会再拉回来。需要 `curl`。GitHub 接口额度用本机 `gh` 登录，或环境变量 `GH_TOKEN`。
+`weba install` 在现有库目录里拉文档。新目录写成 `weba install --root <目录>`。它读取 [many-ppt-skills](https://github.com/brycewang-stanford/many-ppt-skills) 的 HTML 路线，把每个仓库里的 `SKILL.md` 拉进来。已归类的放回原分类，登记表里新出现的放进 `html`。已经从库里拿掉的不会再拉回来。需要 `curl`。目录接口用本机 `gh` 登录，或 `GH_TOKEN` / `GITHUB_TOKEN`。
 
-查找按关键词，多个词都要出现。`--body` 连正文查。`--cat` 只在该分类里找。
+查找是子串匹配，大小写不敏感。空格才分词，一整句没有空格就是一个词，每个词都要出现在名称、项目、分类、简介或路径里。没命中就缩短用词。`--body` 才连正文查。`--cat` 只在该分类里找。名称和项目名排在前面。
 
 `find`、`list`、`show`、`stat`、`video`、`install`、`help` 是命令。要搜这些词本身，写成 `weba find list`。
 
@@ -68,7 +68,7 @@ weba --json show guizang-ppt-skill
 weba --json video deck.html --sec 8 --out deck.mp4
 ```
 
-查找成功时看 `hits` 前 3 条。`file` 是技能文件的绝对路径。换种说法时不要只信第 1 条。
+查找成功时看 `hits` 前几条。`file` 是技能文件的绝对路径。整句搜不到就改成更短的词。
 
 安装成功时看 `files` 和 `failed`。`failed` 为空才算全部拉完。
 

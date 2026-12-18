@@ -39,8 +39,8 @@ weba 查询本地 HTML 幻灯片技能
   --hold 每页秒数
 
 说明
-  install 按登记表把 HTML 路线的技能文档全部拉到库里
-  查找按关键词 多个词都要出现 --body 连正文一起查
+  install 按登记表把 HTML 路线的技能文档全部拉到库里 新目录加 --root
+  查找是子串 空格才分词 每个词都要出现 --body 才查正文
   --json 输出一行 JSON 给 Codex Claude Code AGY Grok 读 终端里不加这个参数仍是原文
   在含 theme-studio 和 academic 等分类的目录下运行 或用 --root
   环境变量 WEBA_ROOT 也是根目录
