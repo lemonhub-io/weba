@@ -1,7 +1,8 @@
 mod front;
 mod scan;
+mod sem;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,13 +25,15 @@ weba 查询本地 HTML 幻灯片技能
   --root 路径
   --cat 分类
   --body
+  --lex
   --all
 
 说明
-  直接写关键词就是查找
+  默认按意思找 模型是 bge-small-zh
+  第一次会下载模型 索引写在库目录的 .weba
+  --lex 改回关键词 --body 只在关键词模式下连正文查
   在含 theme-studio 和 academic 等分类的目录下运行 或用 --root
   环境变量 WEBA_ROOT 也是根目录
-  --body 连 SKILL 正文一起查
   --all 让 stat 统计全部文本
   find list show stat help 是命令 要搜这些词请写 weba find list
 ";
@@ -40,6 +43,7 @@ struct Opt {
     root: Option<PathBuf>,
     cat: Option<String>,
     body: bool,
+    lex: bool,
     all: bool,
     cmd: Cmd,
 }
@@ -94,7 +98,7 @@ fn run() -> i32 {
         .collect();
     match &opt.cmd {
         Cmd::Help => 0,
-        Cmd::Find { words } => cmd_find(&filtered, words, opt.body),
+        Cmd::Find { words } => cmd_find(&root, &skills, &filtered, words, opt.body, opt.lex),
         Cmd::List => cmd_list(&filtered),
         Cmd::Show { query } => cmd_show(&filtered, query),
         Cmd::Stat => cmd_stat(&filtered, opt.all, &root, opt.cat.as_deref()),
@@ -105,6 +109,7 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
     let mut root = None;
     let mut cat = None;
     let mut body = false;
+    let mut lex = false;
     let mut all = false;
     let mut positionals = Vec::new();
     let mut i = 0;
@@ -118,6 +123,7 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
                 root,
                 cat,
                 body,
+                lex,
                 all,
                 cmd: Cmd::Help,
             });
@@ -147,6 +153,8 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
             cat = Some(value.to_string());
         } else if arg == "--body" || arg == "-b" {
             body = true;
+        } else if arg == "--lex" {
+            lex = true;
         } else if arg == "--all" || arg == "-a" {
             all = true;
         } else if arg.starts_with('-') {
@@ -207,6 +215,9 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
     if body && !matches!(cmd, Cmd::Find { .. }) {
         return Err("--body 只用于查找".into());
     }
+    if lex && !matches!(cmd, Cmd::Find { .. }) {
+        return Err("--lex 只用于查找".into());
+    }
     if all && !matches!(cmd, Cmd::Stat) {
         return Err("--all 只用于 stat".into());
     }
@@ -214,6 +225,7 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
         root,
         cat,
         body,
+        lex,
         all,
         cmd,
     })
@@ -250,8 +262,39 @@ fn ensure_cat(skills: &[Skill], cat: &str) -> Result<(), String> {
     }
 }
 
-fn cmd_find(skills: &[&Skill], words: &[String], body: bool) -> i32 {
-    let hits = scan::query(skills, words, body);
+fn cmd_find(
+    root: &Path,
+    skills: &[Skill],
+    shown: &[&Skill],
+    words: &[String],
+    body: bool,
+    lex: bool,
+) -> i32 {
+    if !lex {
+        match sem::search(root, skills, shown, &words.join(" ")) {
+            Ok(hits) => {
+                if hits.is_empty() {
+                    warn("没有匹配");
+                    return 1;
+                }
+                let by_rel: HashMap<&str, &Skill> = shown
+                    .iter()
+                    .map(|skill| (scan::display_rel(&skill.rel), *skill))
+                    .collect();
+                let lines = hits
+                    .iter()
+                    .filter_map(|hit| {
+                        by_rel
+                            .get(hit.rel.as_str())
+                            .map(|skill| format!("{:.2}  {}", hit.score, line(skill)))
+                    })
+                    .collect::<Vec<_>>();
+                return write_lines(&lines);
+            }
+            Err(err) => warn(&format!("语义搜索不可用 改用关键词 {err}")),
+        }
+    }
+    let hits = scan::query(shown, words, body);
     if hits.is_empty() {
         warn("没有匹配");
         return 1;

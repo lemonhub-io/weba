@@ -3,7 +3,7 @@
 在本地技能库里查 HTML 幻灯片技能。仓库只有这个命令，技能原文不入库。
 
 ```
-weba 答辩
+weba 给研究生讲一篇论文
 weba list academic
 weba show guizang-ppt-skill
 weba stat
