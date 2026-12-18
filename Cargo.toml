@@ -1,0 +1,14 @@
+[package]
+name = "weba"
+version = "0.1.0"
+edition = "2021"
+description = "Query a local HTML slide skill library"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "weba"
+path = "src/main.rs"
+
+[profile.release]
+strip = true

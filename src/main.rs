@@ -1,0 +1,501 @@
+mod front;
+mod scan;
+
+use std::collections::BTreeSet;
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::exit;
+
+use scan::Skill;
+
+const HELP: &str = "\
+weba 查询本地 HTML 幻灯片技能
+
+用法
+  weba <关键词> [更多关键词]
+  weba find <关键词>...
+  weba list [分类]
+  weba show <名称>
+  weba stat
+  weba help
+
+选项
+  --root 路径
+  --cat 分类
+  --body
+  --all
+
+说明
+  直接写关键词就是查找
+  在含 theme-studio 和 academic 等分类的目录下运行 或用 --root
+  环境变量 WEBA_ROOT 也是根目录
+  --body 连 SKILL 正文一起查
+  --all 让 stat 统计全部文本
+  find list show stat help 是命令 要搜这些词请写 weba find list
+";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Opt {
+    root: Option<PathBuf>,
+    cat: Option<String>,
+    body: bool,
+    all: bool,
+    cmd: Cmd,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Cmd {
+    Find { words: Vec<String> },
+    List,
+    Show { query: String },
+    Stat,
+    Help,
+}
+
+fn main() {
+    exit(run());
+}
+
+fn run() -> i32 {
+    let opt = match parse_args(env::args().skip(1).collect()) {
+        Ok(opt) => opt,
+        Err(err) => {
+            warn(&err);
+            return 2;
+        }
+    };
+    if matches!(opt.cmd, Cmd::Help) {
+        return write_stdout(HELP);
+    }
+    let root = match resolve_root(&opt) {
+        Ok(root) => root,
+        Err(err) => {
+            warn(&err);
+            return 2;
+        }
+    };
+    let skills = match scan::load(&root) {
+        Ok(skills) => skills,
+        Err(err) => {
+            warn(&err);
+            return 2;
+        }
+    };
+    if let Some(cat) = &opt.cat {
+        if let Err(err) = ensure_cat(&skills, cat) {
+            warn(&err);
+            return 2;
+        }
+    }
+    let filtered: Vec<&Skill> = skills
+        .iter()
+        .filter(|skill| opt.cat.as_ref().is_none_or(|cat| &skill.category == cat))
+        .collect();
+    match &opt.cmd {
+        Cmd::Help => 0,
+        Cmd::Find { words } => cmd_find(&filtered, words, opt.body),
+        Cmd::List => cmd_list(&filtered),
+        Cmd::Show { query } => cmd_show(&filtered, query),
+        Cmd::Stat => cmd_stat(&filtered, opt.all, &root, opt.cat.as_deref()),
+    }
+}
+
+fn parse_args(args: Vec<String>) -> Result<Opt, String> {
+    let mut root = None;
+    let mut cat = None;
+    let mut body = false;
+    let mut all = false;
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positionals.extend(args[i + 1..].iter().cloned());
+            break;
+        } else if arg == "--help" || arg == "-h" {
+            return Ok(Opt {
+                root,
+                cat,
+                body,
+                all,
+                cmd: Cmd::Help,
+            });
+        } else if arg == "--root" || arg == "-r" {
+            i += 1;
+            let value = args
+                .get(i)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "--root 缺少路径".to_string())?;
+            root = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--root=") {
+            if value.is_empty() {
+                return Err("--root 缺少路径".into());
+            }
+            root = Some(PathBuf::from(value));
+        } else if arg == "--cat" || arg == "-c" {
+            i += 1;
+            let value = args
+                .get(i)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "--cat 缺少分类".to_string())?;
+            cat = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--cat=") {
+            if value.is_empty() {
+                return Err("--cat 缺少分类".into());
+            }
+            cat = Some(value.to_string());
+        } else if arg == "--body" || arg == "-b" {
+            body = true;
+        } else if arg == "--all" || arg == "-a" {
+            all = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("未知选项 {arg}"));
+        } else {
+            positionals.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    let cmd = if positionals.is_empty() {
+        if all { Cmd::Stat } else { Cmd::Help }
+    } else {
+        match positionals[0].as_str() {
+            "find" => {
+                let words = positionals[1..].to_vec();
+                if words.is_empty() {
+                    return Err("find 需要关键词".into());
+                }
+                Cmd::Find { words }
+            }
+            "list" => {
+                match positionals.len() {
+                    1 => {}
+                    2 => {
+                        if let Some(existing) = &cat {
+                            if existing != &positionals[1] {
+                                return Err("分类写了两次".into());
+                            }
+                        }
+                        cat = Some(positionals[1].clone());
+                    }
+                    _ => return Err("list 只接受一个分类".into()),
+                }
+                Cmd::List
+            }
+            "show" => {
+                if positionals.len() != 2 {
+                    return Err("show 需要一个名称".into());
+                }
+                Cmd::Show {
+                    query: positionals[1].clone(),
+                }
+            }
+            "stat" => {
+                if positionals.len() != 1 {
+                    return Err("stat 不接受关键词".into());
+                }
+                Cmd::Stat
+            }
+            "help" => Cmd::Help,
+            _ => Cmd::Find {
+                words: positionals,
+            },
+        }
+    };
+
+    if body && !matches!(cmd, Cmd::Find { .. }) {
+        return Err("--body 只用于查找".into());
+    }
+    if all && !matches!(cmd, Cmd::Stat) {
+        return Err("--all 只用于 stat".into());
+    }
+    Ok(Opt {
+        root,
+        cat,
+        body,
+        all,
+        cmd,
+    })
+}
+
+fn resolve_root(opt: &Opt) -> Result<PathBuf, String> {
+    if let Some(path) = &opt.root {
+        return if path.is_dir() {
+            Ok(path.clone())
+        } else {
+            Err(format!("目录不存在 {}", path.display()))
+        };
+    }
+    if let Some(path) = env::var_os("WEBA_ROOT") {
+        let path = PathBuf::from(path);
+        return if path.is_dir() {
+            Ok(path)
+        } else {
+            Err(format!("WEBA_ROOT 不是目录 {}", path.display()))
+        };
+    }
+    let cwd = env::current_dir().map_err(|err| err.to_string())?;
+    scan::find_root(&cwd).ok_or_else(|| "找不到技能库 在库目录下运行或加 --root".to_string())
+}
+
+fn ensure_cat(skills: &[Skill], cat: &str) -> Result<(), String> {
+    let mut names: Vec<&str> = skills.iter().map(|skill| skill.category.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.contains(&cat) {
+        Ok(())
+    } else {
+        Err(format!("没有这个分类 {cat}\n{}", names.join(" ")))
+    }
+}
+
+fn cmd_find(skills: &[&Skill], words: &[String], body: bool) -> i32 {
+    let hits = scan::query(skills, words, body);
+    if hits.is_empty() {
+        warn("没有匹配");
+        return 1;
+    }
+    write_lines(&hits.iter().map(|skill| line(skill)).collect::<Vec<_>>())
+}
+
+fn cmd_list(skills: &[&Skill]) -> i32 {
+    if skills.is_empty() {
+        warn("没有匹配");
+        return 1;
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for skill in skills {
+        if skill.category != current {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            current = skill.category.clone();
+            lines.push(current.clone());
+        }
+        lines.push(format!("  {}", line(skill)));
+    }
+    write_lines(&lines)
+}
+
+fn cmd_show(skills: &[&Skill], query: &str) -> i32 {
+    let hits = pick(skills, query);
+    if hits.is_empty() {
+        warn("没有匹配");
+        return 1;
+    }
+    if hits.len() == 1 {
+        return write_stdout(&detail(hits[0]));
+    }
+    let mut lines = vec!["多个匹配".to_string()];
+    lines.extend(hits.iter().map(|skill| line(skill)));
+    write_lines(&lines)
+}
+
+fn cmd_stat(shown: &[&Skill], all: bool, root: &Path, cat: Option<&str>) -> i32 {
+    let projects = shown
+        .iter()
+        .map(|skill| format!("{}/{}", skill.category, skill.project))
+        .collect::<BTreeSet<_>>();
+    let chars: usize = shown.iter().map(|skill| skill.chars).sum();
+    let han: usize = shown.iter().map(|skill| skill.han).sum();
+    let mut lines = vec![
+        format!("skills {}", shown.len()),
+        format!("projects {}", projects.len()),
+        format!("han {han}"),
+        format!("chars {chars}"),
+    ];
+    let mut current = String::new();
+    let mut count = 0usize;
+    let mut group_han = 0usize;
+    for skill in shown {
+        if skill.category != current {
+            if !current.is_empty() {
+                lines.push(format!("{current}  {count}  {group_han}"));
+            }
+            current = skill.category.clone();
+            count = 0;
+            group_han = 0;
+        }
+        count += 1;
+        group_han += skill.han;
+    }
+    if !current.is_empty() {
+        lines.push(format!("{current}  {count}  {group_han}"));
+    }
+    if all {
+        let text = scan::stat_text(root);
+        lines.push(String::new());
+        lines.push("text".to_string());
+        if let Some(cat) = cat {
+            if let Some(row) = text.by_cat.iter().find(|row| row.0 == cat) {
+                lines.push(format!("files {}", row.1));
+                lines.push(format!("han {}", row.2));
+                lines.push(format!("chars {}", row.3));
+            }
+        } else {
+            lines.push(format!("files {}", text.files));
+            lines.push(format!("han {}", text.han));
+            lines.push(format!("chars {}", text.chars));
+            for (name, files, han, chars) in &text.by_cat {
+                lines.push(format!("{name}  {files}  {han}  {chars}"));
+            }
+        }
+    }
+    write_lines(&lines)
+}
+
+fn pick<'a>(skills: &[&'a Skill], query: &str) -> Vec<&'a Skill> {
+    let query = query.trim().trim_matches('/');
+    let query = query.strip_suffix("/SKILL.md").unwrap_or(query);
+    let exact: Vec<&Skill> = skills
+        .iter()
+        .copied()
+        .filter(|skill| {
+            scan::display_rel(&skill.rel) == query
+                || skill.name == query
+                || skill.project == query
+                || format!("{}/{}", skill.category, skill.project) == query
+        })
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let lowered = query.to_lowercase();
+    skills
+        .iter()
+        .copied()
+        .filter(|skill| {
+            skill.name.to_lowercase().contains(&lowered)
+                || skill.project.to_lowercase().contains(&lowered)
+                || scan::display_rel(&skill.rel)
+                    .to_lowercase()
+                    .contains(&lowered)
+        })
+        .collect()
+}
+
+fn line(skill: &Skill) -> String {
+    let rel = scan::display_rel(&skill.rel);
+    let description = brief(&skill.description, 72);
+    if description.is_empty() {
+        format!("{rel}  {}", skill.name)
+    } else {
+        format!("{rel}  {}  {description}", skill.name)
+    }
+}
+
+fn detail(skill: &Skill) -> String {
+    let mut out = String::new();
+    out.push_str(scan::display_rel(&skill.rel));
+    out.push('\n');
+    out.push_str(&skill.name);
+    out.push('\n');
+    out.push_str(&skill.file.display().to_string());
+    out.push('\n');
+    if !skill.description.is_empty() {
+        out.push('\n');
+        out.push_str(&skill.description);
+        out.push('\n');
+    }
+    let headings = headings(&skill.body);
+    if !headings.is_empty() {
+        out.push('\n');
+        for heading in headings {
+            out.push_str(&heading);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn headings(body: &str) -> Vec<String> {
+    let mut fenced = false;
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || !trimmed.starts_with('#') {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        if out.len() == 24 {
+            break;
+        }
+    }
+    out
+}
+
+fn brief(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for (index, ch) in text.chars().enumerate() {
+        if index == limit {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn write_lines(lines: &[String]) -> i32 {
+    write_stdout(&lines.join("\n"))
+}
+
+fn write_stdout(text: &str) -> i32 {
+    let mut out = io::stdout().lock();
+    if out.write_all(text.as_bytes()).is_err() {
+        return 0;
+    }
+    if !text.ends_with('\n') && out.write_all(b"\n").is_err() {
+        return 0;
+    }
+    0
+}
+
+fn warn(message: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_words_search_in_a_category() {
+        let opt = parse_args(vec![
+            "答辩".into(),
+            "--cat".into(),
+            "academic".into(),
+            "--body".into(),
+        ])
+        .unwrap();
+        assert!(opt.body);
+        assert_eq!(opt.cat.as_deref(), Some("academic"));
+        assert_eq!(
+            opt.cmd,
+            Cmd::Find {
+                words: vec!["答辩".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn list_and_root_flags() {
+        let opt = parse_args(vec!["--root".into(), "/tmp".into(), "list".into(), "media".into()])
+            .unwrap();
+        assert_eq!(opt.root, Some(PathBuf::from("/tmp")));
+        assert_eq!(opt.cat.as_deref(), Some("media"));
+        assert_eq!(opt.cmd, Cmd::List);
+    }
+
+    #[test]
+    fn rejects_unknown_flag() {
+        assert!(parse_args(vec!["--nope".into()]).is_err());
+    }
+}
