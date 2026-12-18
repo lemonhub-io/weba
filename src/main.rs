@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::{exit, Command};
 
 use scan::Skill;
 
@@ -19,6 +19,7 @@ weba 查询本地 HTML 幻灯片技能
   weba list [分类]
   weba show <名称>
   weba stat
+  weba video <文件或网址>
   weba help
 
 选项
@@ -28,6 +29,12 @@ weba 查询本地 HTML 幻灯片技能
   --lex
   --json
   --all
+  --out 输出
+  --sec 秒
+  --fps 帧率
+  --size 宽x高
+  --method auto virtual realtime slides
+  --hold 每页秒数
 
 说明
   默认按意思找 模型是 bge-small-zh
@@ -37,7 +44,11 @@ weba 查询本地 HTML 幻灯片技能
   在含 theme-studio 和 academic 等分类的目录下运行 或用 --root
   环境变量 WEBA_ROOT 也是根目录
   --all 让 stat 统计全部文本
-  find list show stat help 是命令 要搜这些词请写 weba find list
+  video 把做好的 HTML 动画出成 mp4
+  virtual 按帧快进 realtime 按真实时间录 页面里有视频时自动走 realtime
+  slides 逐页截图 每页停留 --hold 秒
+  看不出时长就加 --sec
+  find list show stat video help 是命令 要搜这些词请写 weba find list
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +68,16 @@ enum Cmd {
     List,
     Show { query: String },
     Stat,
+    Video {
+        input: String,
+        out: Option<PathBuf>,
+        sec_ms: Option<u32>,
+        fps: u32,
+        width: u32,
+        height: u32,
+        method: String,
+        hold_ms: u32,
+    },
     Help,
 }
 
@@ -80,6 +101,29 @@ fn run() -> i32 {
         } else {
             write_stdout(HELP)
         };
+    }
+    if let Cmd::Video {
+        input,
+        out,
+        sec_ms,
+        fps,
+        width,
+        height,
+        method,
+        hold_ms,
+    } = &opt.cmd
+    {
+        return cmd_video(
+            opt.json,
+            input,
+            out.as_deref(),
+            *sec_ms,
+            *fps,
+            *width,
+            *height,
+            method,
+            *hold_ms,
+        );
     }
     let root = match resolve_root(&opt) {
         Ok(root) => root,
@@ -106,6 +150,7 @@ fn run() -> i32 {
         Cmd::List => cmd_list(&filtered, opt.json),
         Cmd::Show { query } => cmd_show(&filtered, query, opt.json),
         Cmd::Stat => cmd_stat(&filtered, opt.all, &root, opt.cat.as_deref(), opt.json),
+        Cmd::Video { .. } => 0,
     }
 }
 
@@ -116,6 +161,12 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
     let mut lex = false;
     let mut json = false;
     let mut all = false;
+    let mut out_path = None;
+    let mut sec_ms = None;
+    let mut fps = None;
+    let mut size = None;
+    let mut method = None;
+    let mut hold_ms = None;
     let mut positionals = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -165,6 +216,36 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
             json = true;
         } else if arg == "--all" || arg == "-a" {
             all = true;
+        } else if arg == "--out" || arg == "-o" {
+            i += 1;
+            let value = args
+                .get(i)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "--out 缺少路径".to_string())?;
+            out_path = Some(PathBuf::from(value));
+        } else if arg == "--sec" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| "--sec 缺少秒数".to_string())?;
+            sec_ms = Some(parse_ms("--sec", value, 600_000)?);
+        } else if arg == "--fps" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| "--fps 缺少帧率".to_string())?;
+            fps = Some(parse_fps(value)?);
+        } else if arg == "--size" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| "--size 缺少尺寸".to_string())?;
+            size = Some(parse_size(value)?);
+        } else if arg == "--method" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| "--method 缺少方式".to_string())?;
+            if !matches!(value.as_str(), "auto" | "virtual" | "realtime" | "slides") {
+                return Err("method 只能是 auto virtual realtime slides".into());
+            }
+            method = Some(value.clone());
+        } else if arg == "--hold" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| "--hold 缺少秒数".to_string())?;
+            hold_ms = Some(parse_ms("--hold", value, 60_000)?);
         } else if arg.starts_with('-') {
             return Err(format!("未知选项 {arg}"));
         } else {
@@ -173,6 +254,12 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
         i += 1;
     }
 
+    let video_flags = out_path.is_some()
+        || sec_ms.is_some()
+        || fps.is_some()
+        || size.is_some()
+        || method.is_some()
+        || hold_ms.is_some();
     let cmd = if positionals.is_empty() {
         if all { Cmd::Stat } else { Cmd::Help }
     } else {
@@ -214,12 +301,34 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
                 Cmd::Stat
             }
             "help" => Cmd::Help,
+            "video" => {
+                if positionals.len() != 2 {
+                    return Err("video 需要一个 HTML 文件或网址".into());
+                }
+                let (width, height) = size.unwrap_or((1920, 1080));
+                Cmd::Video {
+                    input: positionals[1].clone(),
+                    out: out_path,
+                    sec_ms,
+                    fps: fps.unwrap_or(30),
+                    width,
+                    height,
+                    method: method.clone().unwrap_or_else(|| "auto".into()),
+                    hold_ms: hold_ms.unwrap_or(2000),
+                }
+            }
             _ => Cmd::Find {
                 words: positionals,
             },
         }
     };
 
+    if video_flags && !matches!(cmd, Cmd::Video { .. }) {
+        return Err("--out --sec --fps --size --method --hold 只用于 video".into());
+    }
+    if matches!(cmd, Cmd::Video { .. }) && (body || lex || all || cat.is_some()) {
+        return Err("video 不用 --body --lex --all --cat".into());
+    }
     if body && !matches!(cmd, Cmd::Find { .. }) {
         return Err("--body 只用于查找".into());
     }
@@ -748,6 +857,122 @@ fn warn(message: &str) {
     let _ = writeln!(err, "{message}");
 }
 
+fn parse_ms(flag: &str, value: &str, max_ms: u32) -> Result<u32, String> {
+    let number: f64 = value.parse().map_err(|_| format!("{flag} 不是数字"))?;
+    if number <= 0.0 {
+        return Err(format!("{flag} 要大于 0"));
+    }
+    let ms = (number * 1000.0).round();
+    if ms > f64::from(max_ms) {
+        return Err(format!("{flag} 太长"));
+    }
+    Ok(ms as u32)
+}
+
+fn parse_fps(value: &str) -> Result<u32, String> {
+    let number: u32 = value.parse().map_err(|_| "--fps 不是整数".to_string())?;
+    if (1..=60).contains(&number) {
+        Ok(number)
+    } else {
+        Err("--fps 要在 1 到 60".into())
+    }
+}
+
+fn parse_size(value: &str) -> Result<(u32, u32), String> {
+    let mut parts = value.split(['x', 'X', '×', '*']);
+    let width: u32 = parts
+        .next()
+        .unwrap_or("")
+        .parse()
+        .map_err(|_| "--size 写成 1920x1080".to_string())?;
+    let height: u32 = parts
+        .next()
+        .unwrap_or("")
+        .parse()
+        .map_err(|_| "--size 写成 1920x1080".to_string())?;
+    if parts.next().is_some() || !(16..=3840).contains(&width) || !(16..=2160).contains(&height) {
+        return Err("--size 超出范围".into());
+    }
+    if width % 2 == 1 || height % 2 == 1 {
+        return Err("--size 宽高都要是偶数".into());
+    }
+    Ok((width, height))
+}
+
+fn cmd_video(
+    json: bool,
+    input: &str,
+    out: Option<&Path>,
+    sec_ms: Option<u32>,
+    fps: u32,
+    width: u32,
+    height: u32,
+    method: &str,
+    hold_ms: u32,
+) -> i32 {
+    let script = match recorder_script() {
+        Ok(path) => path,
+        Err(err) => return fail(json, &err, 2),
+    };
+    let mut command = Command::new("node");
+    command.arg(&script).arg("--input").arg(input);
+    command.arg("--fps").arg(fps.to_string());
+    command.arg("--size").arg(format!("{width}x{height}"));
+    command.arg("--method").arg(method);
+    command
+        .arg("--hold")
+        .arg(format!("{:.3}", f64::from(hold_ms) / 1000.0));
+    if let Some(out) = out {
+        command.arg("--out").arg(out);
+    }
+    if let Some(sec_ms) = sec_ms {
+        command
+            .arg("--sec")
+            .arg(format!("{:.3}", f64::from(sec_ms) / 1000.0));
+    }
+    if json {
+        command.arg("--json");
+    }
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => fail(json, "找不到 node", 2),
+        Err(err) => fail(json, &err.to_string(), 1),
+    }
+}
+
+fn recorder_script() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("WEBA_RECORDER") {
+        let path = PathBuf::from(path);
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!("WEBA_RECORDER 不是文件 {}", path.display()))
+        };
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../cli/record/video.ts"));
+            candidates.push(dir.join("record/video.ts"));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let mut dir = cwd.as_path();
+        for _ in 0..8 {
+            candidates.push(dir.join("cli/record/video.ts"));
+            candidates.push(dir.join("record/video.ts"));
+            match dir.parent() {
+                Some(parent) if parent != dir => dir = parent,
+                _ => break,
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| "找不到录制脚本 cli/record/video.ts".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +1016,39 @@ mod tests {
         assert!(opt.json);
         assert_eq!(opt.cmd, Cmd::List);
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+    }
+
+    #[test]
+    fn video_command_parses_capture_flags() {
+        let opt = parse_args(vec![
+            "video".into(),
+            "deck.html".into(),
+            "--sec".into(),
+            "3.5".into(),
+            "--size".into(),
+            "1280x720".into(),
+            "--method".into(),
+            "realtime".into(),
+            "--fps".into(),
+            "24".into(),
+            "--out".into(),
+            "out.mp4".into(),
+            "--hold".into(),
+            "1.5".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            opt.cmd,
+            Cmd::Video {
+                input: "deck.html".into(),
+                out: Some(PathBuf::from("out.mp4")),
+                sec_ms: Some(3500),
+                fps: 24,
+                width: 1280,
+                height: 720,
+                method: "realtime".into(),
+                hold_ms: 1500,
+            }
+        );
     }
 }
