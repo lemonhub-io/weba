@@ -26,12 +26,14 @@ weba 查询本地 HTML 幻灯片技能
   --cat 分类
   --body
   --lex
+  --json
   --all
 
 说明
   默认按意思找 模型是 bge-small-zh
   第一次会下载模型 索引写在库目录的 .weba
   --lex 改回关键词 --body 只在关键词模式下连正文查
+  --json 输出一行 JSON 给 Codex Claude Code AGY Grok 读 终端里不加这个参数仍是原文
   在含 theme-studio 和 academic 等分类的目录下运行 或用 --root
   环境变量 WEBA_ROOT 也是根目录
   --all 让 stat 统计全部文本
@@ -44,6 +46,7 @@ struct Opt {
     cat: Option<String>,
     body: bool,
     lex: bool,
+    json: bool,
     all: bool,
     cmd: Cmd,
 }
@@ -62,34 +65,33 @@ fn main() {
 }
 
 fn run() -> i32 {
-    let opt = match parse_args(env::args().skip(1).collect()) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let json = args.iter().any(|arg| arg == "--json");
+    let opt = match parse_args(args) {
         Ok(opt) => opt,
-        Err(err) => {
-            warn(&err);
-            return 2;
-        }
+        Err(err) => return fail(json, &err, 2),
     };
     if matches!(opt.cmd, Cmd::Help) {
-        return write_stdout(HELP);
+        return if opt.json {
+            write_stdout(&format!(
+                "{{\"ok\":true,\"cmd\":\"help\",\"text\":\"{}\"}}",
+                json_escape(HELP)
+            ))
+        } else {
+            write_stdout(HELP)
+        };
     }
     let root = match resolve_root(&opt) {
         Ok(root) => root,
-        Err(err) => {
-            warn(&err);
-            return 2;
-        }
+        Err(err) => return fail(opt.json, &err, 2),
     };
     let skills = match scan::load(&root) {
         Ok(skills) => skills,
-        Err(err) => {
-            warn(&err);
-            return 2;
-        }
+        Err(err) => return fail(opt.json, &err, 2),
     };
     if let Some(cat) = &opt.cat {
         if let Err(err) = ensure_cat(&skills, cat) {
-            warn(&err);
-            return 2;
+            return fail(opt.json, &err, 2);
         }
     }
     let filtered: Vec<&Skill> = skills
@@ -98,10 +100,12 @@ fn run() -> i32 {
         .collect();
     match &opt.cmd {
         Cmd::Help => 0,
-        Cmd::Find { words } => cmd_find(&root, &skills, &filtered, words, opt.body, opt.lex),
-        Cmd::List => cmd_list(&filtered),
-        Cmd::Show { query } => cmd_show(&filtered, query),
-        Cmd::Stat => cmd_stat(&filtered, opt.all, &root, opt.cat.as_deref()),
+        Cmd::Find { words } => {
+            cmd_find(&root, &skills, &filtered, words, opt.body, opt.lex, opt.json)
+        }
+        Cmd::List => cmd_list(&filtered, opt.json),
+        Cmd::Show { query } => cmd_show(&filtered, query, opt.json),
+        Cmd::Stat => cmd_stat(&filtered, opt.all, &root, opt.cat.as_deref(), opt.json),
     }
 }
 
@@ -110,6 +114,7 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
     let mut cat = None;
     let mut body = false;
     let mut lex = false;
+    let mut json = false;
     let mut all = false;
     let mut positionals = Vec::new();
     let mut i = 0;
@@ -124,6 +129,7 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
                 cat,
                 body,
                 lex,
+                json,
                 all,
                 cmd: Cmd::Help,
             });
@@ -155,6 +161,8 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
             body = true;
         } else if arg == "--lex" {
             lex = true;
+        } else if arg == "--json" {
+            json = true;
         } else if arg == "--all" || arg == "-a" {
             all = true;
         } else if arg.starts_with('-') {
@@ -226,6 +234,7 @@ fn parse_args(args: Vec<String>) -> Result<Opt, String> {
         cat,
         body,
         lex,
+        json,
         all,
         cmd,
     })
@@ -269,43 +278,68 @@ fn cmd_find(
     words: &[String],
     body: bool,
     lex: bool,
+    json: bool,
 ) -> i32 {
+    let query = words.join(" ");
     if !lex {
-        match sem::search(root, skills, shown, &words.join(" ")) {
+        match sem::search(root, skills, shown, &query) {
             Ok(hits) => {
                 if hits.is_empty() {
-                    warn("没有匹配");
-                    return 1;
+                    return miss(json, "find");
                 }
                 let by_rel: HashMap<&str, &Skill> = shown
                     .iter()
                     .map(|skill| (scan::display_rel(&skill.rel), *skill))
                     .collect();
-                let lines = hits
+                let pairs: Vec<(&Skill, f32)> = hits
                     .iter()
-                    .filter_map(|hit| {
-                        by_rel
-                            .get(hit.rel.as_str())
-                            .map(|skill| format!("{:.2}  {}", hit.score, line(skill)))
-                    })
+                    .filter_map(|hit| by_rel.get(hit.rel.as_str()).map(|skill| (*skill, hit.score)))
+                    .collect();
+                if pairs.is_empty() {
+                    return miss(json, "find");
+                }
+                if json {
+                    return write_stdout(&find_json_scored(&query, "sem", None, &pairs));
+                }
+                let lines = pairs
+                    .iter()
+                    .map(|(skill, score)| format!("{score:.2}  {}", line(skill)))
                     .collect::<Vec<_>>();
                 return write_lines(&lines);
             }
-            Err(err) => warn(&format!("语义搜索不可用 改用关键词 {err}")),
+            Err(err) => {
+                if !json {
+                    warn(&format!("语义搜索不可用 改用关键词 {err}"));
+                }
+                let hits = scan::query(shown, words, body);
+                if hits.is_empty() {
+                    return miss(json, "find");
+                }
+                if json {
+                    return write_stdout(&find_json(&query, "lex", Some(&err), hits));
+                }
+            }
         }
     }
     let hits = scan::query(shown, words, body);
     if hits.is_empty() {
-        warn("没有匹配");
-        return 1;
+        return miss(json, "find");
+    }
+    if json {
+        return write_stdout(&find_json(&query, "lex", None, &hits));
     }
     write_lines(&hits.iter().map(|skill| line(skill)).collect::<Vec<_>>())
 }
 
-fn cmd_list(skills: &[&Skill]) -> i32 {
+fn cmd_list(skills: &[&Skill], json: bool) -> i32 {
     if skills.is_empty() {
-        warn("没有匹配");
-        return 1;
+        return miss(json, "list");
+    }
+    if json {
+        return write_stdout(&format!(
+            "{{\"ok\":true,\"cmd\":\"list\",\"skills\":{}}}",
+            skills_json(skills, false)
+        ));
     }
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -322,11 +356,16 @@ fn cmd_list(skills: &[&Skill]) -> i32 {
     write_lines(&lines)
 }
 
-fn cmd_show(skills: &[&Skill], query: &str) -> i32 {
+fn cmd_show(skills: &[&Skill], query: &str, json: bool) -> i32 {
     let hits = pick(skills, query);
     if hits.is_empty() {
-        warn("没有匹配");
-        return 1;
+        return miss(json, "show");
+    }
+    if json {
+        return write_stdout(&format!(
+            "{{\"ok\":true,\"cmd\":\"show\",\"matches\":{}}}",
+            skills_json(&hits, true)
+        ));
     }
     if hits.len() == 1 {
         return write_stdout(&detail(hits[0]));
@@ -336,13 +375,16 @@ fn cmd_show(skills: &[&Skill], query: &str) -> i32 {
     write_lines(&lines)
 }
 
-fn cmd_stat(shown: &[&Skill], all: bool, root: &Path, cat: Option<&str>) -> i32 {
+fn cmd_stat(shown: &[&Skill], all: bool, root: &Path, cat: Option<&str>, json: bool) -> i32 {
     let projects = shown
         .iter()
         .map(|skill| format!("{}/{}", skill.category, skill.project))
         .collect::<BTreeSet<_>>();
     let chars: usize = shown.iter().map(|skill| skill.chars).sum();
     let han: usize = shown.iter().map(|skill| skill.han).sum();
+    if json {
+        return write_stdout(&stat_json(shown, all, root, cat, projects.len(), chars, han));
+    }
     let mut lines = vec![
         format!("skills {}", shown.len()),
         format!("projects {}", projects.len()),
@@ -387,6 +429,207 @@ fn cmd_stat(shown: &[&Skill], all: bool, root: &Path, cat: Option<&str>) -> i32 
         }
     }
     write_lines(&lines)
+}
+
+fn find_json(query: &str, mode: &str, fallback: Option<&str>, hits: &[&Skill]) -> String {
+    let mut out = format!(
+        "{{\"ok\":true,\"cmd\":\"find\",\"mode\":\"{mode}\",\"query\":\"{}\"",
+        json_escape(query)
+    );
+    if let Some(message) = fallback {
+        out.push_str(&format!(",\"fallback\":\"{}\"", json_escape(message)));
+    }
+    out.push_str(&format!(",\"hits\":{}}}", skills_json(hits, false)));
+    out
+}
+
+fn find_json_scored(query: &str, mode: &str, fallback: Option<&str>, hits: &[(&Skill, f32)]) -> String {
+    let mut out = format!(
+        "{{\"ok\":true,\"cmd\":\"find\",\"mode\":\"{mode}\",\"query\":\"{}\"",
+        json_escape(query)
+    );
+    if let Some(message) = fallback {
+        out.push_str(&format!(",\"fallback\":\"{}\"", json_escape(message)));
+    }
+    out.push_str(",\"hits\":[");
+    for (index, (skill, score)) in hits.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let mut item = skill_json(skill, false);
+        item.pop();
+        let score = if score.is_finite() { *score } else { 0.0 };
+        item.push_str(&format!(",\"score\":{score:.4}}}"));
+        out.push_str(&item);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn skills_json(skills: &[&Skill], with_headings: bool) -> String {
+    let mut out = String::from("[");
+    for (index, skill) in skills.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&skill_json(skill, with_headings));
+    }
+    out.push(']');
+    out
+}
+
+fn skill_json(skill: &Skill, with_headings: bool) -> String {
+    let description = if with_headings {
+        skill.description.clone()
+    } else {
+        brief(&skill.description, 400)
+    };
+    let mut out = format!(
+        "{{\"rel\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"project\":\"{}\",\"description\":\"{}\",\"file\":\"{}\"",
+        json_escape(scan::display_rel(&skill.rel)),
+        json_escape(&skill.name),
+        json_escape(&skill.category),
+        json_escape(&skill.project),
+        json_escape(&description),
+        json_escape(&file_of(skill))
+    );
+    if with_headings {
+        out.push_str(",\"headings\":[");
+        for (index, heading) in headings(&skill.body).iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&json_escape(heading));
+            out.push('"');
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+
+fn stat_json(
+    shown: &[&Skill],
+    all: bool,
+    root: &Path,
+    cat: Option<&str>,
+    projects: usize,
+    chars: usize,
+    han: usize,
+) -> String {
+    let mut groups = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    let mut group_han = 0usize;
+    for skill in shown {
+        if skill.category != current {
+            if !current.is_empty() {
+                groups.push((current.clone(), count, group_han));
+            }
+            current = skill.category.clone();
+            count = 0;
+            group_han = 0;
+        }
+        count += 1;
+        group_han += skill.han;
+    }
+    if !current.is_empty() {
+        groups.push((current, count, group_han));
+    }
+    let mut categories = String::from("[");
+    for (index, (name, skills, han)) in groups.iter().enumerate() {
+        if index > 0 {
+            categories.push(',');
+        }
+        categories.push_str(&format!(
+            "{{\"name\":\"{}\",\"skills\":{skills},\"han\":{han}}}",
+            json_escape(name)
+        ));
+    }
+    categories.push(']');
+    let mut out = format!(
+        "{{\"ok\":true,\"cmd\":\"stat\",\"skills\":{},\"projects\":{projects},\"han\":{han},\"chars\":{chars},\"categories\":{categories}",
+        shown.len()
+    );
+    if all {
+        let text = scan::stat_text(root);
+        if let Some(cat) = cat {
+            if let Some(row) = text.by_cat.iter().find(|row| row.0 == cat) {
+                out.push_str(&format!(
+                    ",\"text\":{{\"files\":{},\"han\":{},\"chars\":{}}}",
+                    row.1, row.2, row.3
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                ",\"text\":{{\"files\":{},\"han\":{},\"chars\":{},\"categories\":[",
+                text.files, text.han, text.chars
+            ));
+            for (index, (name, files, han, chars)) in text.by_cat.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"name\":\"{}\",\"files\":{files},\"han\":{han},\"chars\":{chars}}}",
+                    json_escape(name)
+                ));
+            }
+            out.push_str("]}");
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn file_of(skill: &Skill) -> String {
+    fs_canonicalize(&skill.file)
+}
+
+fn fs_canonicalize(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn miss(json: bool, cmd: &str) -> i32 {
+    if json {
+        let _ = write_stdout(&format!(
+            "{{\"ok\":false,\"error\":\"没有匹配\",\"cmd\":\"{cmd}\"}}"
+        ));
+    } else {
+        warn("没有匹配");
+    }
+    1
+}
+
+fn fail(json: bool, message: &str, code: i32) -> i32 {
+    if json {
+        let _ = write_stdout(&format!(
+            "{{\"ok\":false,\"error\":\"{}\"}}",
+            json_escape(message)
+        ));
+    } else {
+        warn(message);
+    }
+    code
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{c:04x}")),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn pick<'a>(skills: &[&'a Skill], query: &str) -> Vec<&'a Skill> {
@@ -540,5 +783,13 @@ mod tests {
     #[test]
     fn rejects_unknown_flag() {
         assert!(parse_args(vec!["--nope".into()]).is_err());
+    }
+
+    #[test]
+    fn json_flag_escapes_quotes() {
+        let opt = parse_args(vec!["--json".into(), "list".into()]).unwrap();
+        assert!(opt.json);
+        assert_eq!(opt.cmd, Cmd::List);
+        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
     }
 }
